@@ -105,9 +105,44 @@ jobs:
 
           export AETHERLINK_SYNTHETIC_RDI_ALLOW=1
           export AETHERLINK_SYNTHETIC_RDI_ALLOWED_DATABASES="aetherlink_iot"
+
+          # 带指数退避的重试包装：Docker Hub 的 auth.docker.io 偶发 504/网络抖动
+          # 会让一次拉取失败直接判定整条 fail-closed 流水线为红，这里只对"偶发"
+          # 做有限重试，真实配置错误仍会在达到上限后正常失败（不掩盖问题）。
+          retry() {
+            local desc="$1"
+            shift
+            local max_attempts=5
+            local attempt=1
+            local delay
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "::error::${desc} failed after ${max_attempts} attempts" >&2
+                return 1
+              fi
+              delay=$((attempt * 15))
+              echo "::warning::${desc} attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s" >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
+          # 1) 先生成 .env 并跑 doctor（--doctor 不会启动容器），
+          #    让后续 docker compose 能解析 compose 文件里的必填变量。
+          AETHERLINK_NO_BUILD= bash deploy/init.sh --doctor
+
+          # 2) 预拉基础镜像（postgres / redis 为纯镜像服务，不含 build 段），
+          #    失败重试；把偶发 504 挡在启动之前。
+          retry "pull base images" docker compose pull postgres redis
+
+          # 3) 正式启动整栈
           AETHERLINK_NO_BUILD= bash deploy/init.sh --performance-tier light --skip-verify
-          # Ensure fresh binary: no Docker cache for backend image
-          docker compose build --no-cache backend
+
+          # 4) Ensure fresh binary: no Docker cache for backend image
+          retry "build backend image" docker compose build --no-cache backend
 
       - name: Wait for backend readiness
         shell: bash
